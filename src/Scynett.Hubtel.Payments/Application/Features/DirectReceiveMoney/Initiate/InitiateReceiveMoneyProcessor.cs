@@ -15,6 +15,24 @@ using Scynett.Hubtel.Payments.Infrastructure.Storage;
 
 namespace Scynett.Hubtel.Payments.Application.Features.DirectReceiveMoney.Initiate;
 
+/// <summary>
+/// Initiates a Direct Receive Money payment.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Behaviour change (payment safety):</b> the payment is recorded as pending <i>before</i> the request
+/// is sent, keyed by client reference (see <see cref="PendingTransactionKeys"/>). Previously it was only
+/// recorded after Hubtel answered "accepted", so a request whose answer was lost — or an accepted request
+/// followed by a storage failure — left a customer with a live payment prompt and nothing anywhere that
+/// would ever reconcile it. The provisional entry is replaced by Hubtel's transaction id once known,
+/// removed when Hubtel definitively rejects the request, and kept when the outcome is unknown so the
+/// pending transactions worker can resolve it.
+/// </para>
+/// <para>
+/// If the pending entry cannot be written, nothing is sent to Hubtel: an untracked debit is worse than a
+/// refused one.
+/// </para>
+/// </remarks>
 internal sealed class InitiateReceiveMoneyProcessor(
     IHubtelReceiveMoneyGateway gateway,
     IPendingTransactionsStore pendingStore,
@@ -43,6 +61,10 @@ internal sealed class InitiateReceiveMoneyProcessor(
             return OperationResult<InitiateReceiveMoneyResult>.Failure(
                 Error.Validation("DirectReceiveMoney.ValidationFailed", message));
         }
+
+        // Set once the request may have left the building. From then on "we do not know" is the only
+        // honest answer to any failure.
+        var requestSent = false;
 
         try
         {
@@ -74,27 +96,33 @@ internal sealed class InitiateReceiveMoneyProcessor(
                 return OperationResult<InitiateReceiveMoneyResult>.Failure(
                     Error.Validation(
                         "DirectReceiveMoney.MissingPosSalesId",
-                        "POS Sales ID is not configured. Please set either HubtelOptions.MerchantAccountNumber or DirectReceiveMoneyOptions.PosSalesIdOverride."));
+                        "POS Sales ID is not configured. Please set either HubtelOptions.MerchantAccountNumber or DirectReceiveMoneyOptions.PosSalesId."));
             }
 
             // 2) Map request -> gateway request
-            var gatewayRequest = new GatewayInitiateReceiveMoneyRequest(
-                CustomerName: request.CustomerName ?? string.Empty,
-                PosSalesId: posSalesId,
-                CustomerMsisdn: request.CustomerMobileNumber,
-                CustomerEmail: request.CustomerEmail ?? string.Empty,
-                Channel: request.Channel,
-                Amount: request.Amount.ToString("F2", CultureInfo.InvariantCulture),
-                CallbackUrl: request.PrimaryCallbackEndPoint,
-                Description: request.Description,
-                ClientReference: request.ClientReference);
+            var gatewayRequest = InitiateReceiveMoneyMapping.ToGatewayRequest(
+                request,
+                posSalesId,
+                request.PrimaryCallbackEndPoint);
 
-            // 3) Call gateway - returns GatewayInitiateReceiveMoneyResult directly
+            // 3) Record the payment as pending BEFORE sending it. If this throws, nothing has been sent
+            //    and the failure below is a definitive one.
+            var provisionalKey = PendingTransactionKeys.ForClientReference(request.ClientReference);
+
+            await pendingStore.AddAsync(
+                provisionalKey,
+                request.ClientReference,
+                DateTimeOffset.UtcNow,
+                ct).ConfigureAwait(false);
+
+            // 4) Call gateway - returns GatewayInitiateReceiveMoneyResult directly
+            requestSent = true;
+
             var gatewayResponse = await gateway.InitiateAsync(gatewayRequest, ct)
                 .ConfigureAwait(false);
             activity?.SetTag("hubtel.transactionId", gatewayResponse.TransactionId);
 
-            // 4) Decision (your factory)
+            // 5) Decision
             var decision = HubtelResponseDecisionFactory.Create(
                 gatewayResponse.ResponseCode,
                 gatewayResponse.Message);
@@ -107,39 +135,16 @@ internal sealed class InitiateReceiveMoneyProcessor(
                 decision.NextAction,
                 decision.IsFinal);
 
-            // 5) Persist pending when waiting for callback
-            if (decision.NextAction == NextAction.WaitForCallback)
-            {
-                if (!string.IsNullOrWhiteSpace(gatewayResponse.TransactionId))
-                {
-                    await pendingStore.AddAsync(
-                        gatewayResponse.TransactionId,
-                        request.ClientReference,
-                        DateTimeOffset.UtcNow,
-                        ct).ConfigureAwait(false);
+            // 6) Settle the pending entry now that Hubtel has (or has not) answered
+            await SettlePendingAsync(request, gatewayResponse, decision, provisionalKey, ct).ConfigureAwait(false);
 
-                    InitiateReceiveMoneyLogMessages.PendingStored(
-                        logger,
-                        request.ClientReference,
-                        gatewayResponse.TransactionId);
-                }
-                else
-                {
-                    InitiateReceiveMoneyLogMessages.PendingButMissingTransactionId(
-                        logger,
-                        request.ClientReference,
-                        decision.Code);
-                    // Just logginthis .What do I have to do????
-                }
-            }
-
-            // 6) Build result using mapper
+            // 7) Build result using mapper
             var result = InitiateReceiveMoneyMapping.ToResult(
                 request,
                 gatewayResponse,
                 decision);
 
-            // 7a) Transport/unknown outcome: we do NOT know whether the customer was debited.
+            // 8a) Transport/unknown outcome: we do NOT know whether the customer was debited.
             // This is a failure to *obtain an answer*, not a failed payment. The error is marked
             // non-final + retryable and carries the HTTP status (when there was one) so the caller
             // can verify via the Transaction Status API instead of telling the customer it failed.
@@ -154,13 +159,12 @@ internal sealed class InitiateReceiveMoneyProcessor(
                     gatewayResponse.ResponseCode,
                     gatewayResponse.Message ?? "No message provided");
 
-                var transientError = Error.Problem(
-                        $"DirectReceiveMoney.{decision.Category}",
-                        decision.CustomerMessage ?? gatewayResponse.Message ?? "The payment outcome is not yet known.")
-                    .WithProvider(gatewayResponse.ResponseCode, gatewayResponse.Message)
-                    .WithMetadata("isFinal", "false")
-                    .WithMetadata("shouldRetry", "true")
-                    .WithMetadata("nextAction", decision.NextAction.ToString());
+                var transientError = MarkOutcomeUnknown(
+                        Error.Problem(
+                            $"DirectReceiveMoney.{decision.Category}",
+                            decision.CustomerMessage ?? gatewayResponse.Message ?? "The payment outcome is not yet known."),
+                        decision.NextAction)
+                    .WithProvider(gatewayResponse.ResponseCode, gatewayResponse.Message);
 
                 if (gatewayResponse.HttpStatusCode is int httpStatus)
                 {
@@ -172,7 +176,7 @@ internal sealed class InitiateReceiveMoneyProcessor(
                 return OperationResult<InitiateReceiveMoneyResult>.Failure(transientError);
             }
 
-            // 7b) Check if this is a failure scenario that should return failure
+            // 8b) Check if this is a failure scenario that should return failure
             if (!decision.IsSuccess && decision.IsFinal)
             {
                 activity?.SetStatus(ActivityStatusCode.Error, decision.CustomerMessage ?? gatewayResponse.Message);
@@ -203,24 +207,71 @@ internal sealed class InitiateReceiveMoneyProcessor(
                 request.ClientReference);
             Activity.Current?.SetStatus(ActivityStatusCode.Error, ex.Message);
 
+            var error = Error.Problem(
+                    "DirectReceiveMoney.UnhandledException",
+                    requestSent
+                        ? "The payment request was sent but its outcome could not be established."
+                        : "An unexpected error occurred while initiating the payment.")
+                .WithMetadata("exception", ex.GetType().Name);
+
+            // Anything that goes wrong after the request was sent (a cancelled call, a storage failure
+            // after Hubtel accepted) leaves the customer possibly debited. The provisional pending
+            // entry is still in place, so the worker will resolve it; the caller must not report a
+            // failed payment.
             return OperationResult<InitiateReceiveMoneyResult>.Failure(
-                Error.Problem(
-                        "DirectReceiveMoney.UnhandledException",
-                        "An unexpected error occurred while initiating the payment.")
-                    .WithMetadata("exception", ex.GetType().Name));
+                requestSent ? MarkOutcomeUnknown(error, NextAction.RetryLater) : error);
         }
     }
 
-    private static string DetermineStatus(HandlingDecision decision)
+    private async Task SettlePendingAsync(
+        InitiateReceiveMoneyRequest request,
+        GatewayInitiateReceiveMoneyResult gatewayResponse,
+        HandlingDecision decision,
+        string provisionalKey,
+        CancellationToken ct)
     {
-        if (decision.IsSuccess)
-            return "Success";
+        if (decision.NextAction == NextAction.WaitForCallback)
+        {
+            if (string.IsNullOrWhiteSpace(gatewayResponse.TransactionId))
+            {
+                // Accepted, but Hubtel gave us no id to track it by. The provisional entry stays, so the
+                // worker resolves this payment by client reference.
+                InitiateReceiveMoneyLogMessages.PendingButMissingTransactionId(
+                    logger,
+                    request.ClientReference,
+                    decision.Code);
+                return;
+            }
 
+            // Add the real entry first: if that fails, the provisional one is still there.
+            await pendingStore.AddAsync(
+                gatewayResponse.TransactionId,
+                request.ClientReference,
+                DateTimeOffset.UtcNow,
+                ct).ConfigureAwait(false);
+
+            await pendingStore.RemoveAsync(provisionalKey, ct).ConfigureAwait(false);
+
+            InitiateReceiveMoneyLogMessages.PendingStored(
+                logger,
+                request.ClientReference,
+                gatewayResponse.TransactionId);
+            return;
+        }
+
+        // A definitive answer (immediate success or a real rejection): nothing left to reconcile.
+        // A non-final answer (HTTP_ERROR, unknown code) keeps the provisional entry for the worker.
         if (decision.IsFinal)
-            return "Failed";
-
-        return "Pending";
+        {
+            await pendingStore.RemoveAsync(provisionalKey, ct).ConfigureAwait(false);
+        }
     }
+
+    private static Error MarkOutcomeUnknown(Error error, NextAction nextAction)
+        => error
+            .WithMetadata("isFinal", "false")
+            .WithMetadata("shouldRetry", "true")
+            .WithMetadata("nextAction", nextAction.ToString());
 
     private static string MaskMsisdn(string msisdn)
     {
@@ -233,4 +284,3 @@ internal sealed class InitiateReceiveMoneyProcessor(
         return $"{prefix}***{suffix}";
     }
 }
-

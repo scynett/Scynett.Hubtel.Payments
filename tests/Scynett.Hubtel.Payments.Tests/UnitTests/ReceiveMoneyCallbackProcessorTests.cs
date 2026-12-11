@@ -16,73 +16,51 @@ namespace Scynett.Hubtel.Payments.Tests.UnitTests;
 
 public sealed class ReceiveMoneyCallbackProcessorTests : UnitTestBase
 {
+    private readonly Mock<IPendingTransactionsStore> _pendingStore = new();
+    private readonly Mock<ICallbackAuditStore> _auditStore = new();
+    private readonly Mock<IReceiveMoneyCallbackVerifier> _verifier = new();
+
+    public ReceiveMoneyCallbackProcessorTests()
+    {
+        _verifier
+            .Setup(x => x.VerifyAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<HandlingDecision>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CallbackVerificationOutcome.Verified);
+    }
+
     [Fact]
     public async Task ExecuteAsync_ShouldReturnExistingResult_WhenDuplicate()
     {
-        var pendingStore = new Mock<IPendingTransactionsStore>();
-        var auditStore = new Mock<ICallbackAuditStore>();
-        var validator = new Mock<IValidator<ReceiveMoneyCallbackRequest>>();
-        validator.Setup(v => v.ValidateAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new FluentValidation.Results.ValidationResult());
         var existingResult = CreateResult();
-        auditStore.Setup(x => x.TryStartAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CallbackAuditStartResult(false, existingResult));
+        SetupStart(new CallbackAuditStartResult(false, existingResult));
+        var reactions = 0;
 
-        var processor = new ReceiveMoneyCallbackProcessor(
-            pendingStore.Object,
-            auditStore.Object,
-            validator.Object,
-            Mock.Of<ILogger<ReceiveMoneyCallbackProcessor>>());
-
-        var result = await processor.ExecuteAsync(CreateRequest(), CancellationToken.None);
+        var result = await CreateProcessor().ExecuteAsync(CreateRequest(), (_, _) => { reactions++; return Task.CompletedTask; });
 
         result.IsSuccess.Should().BeTrue();
         result.Value.Should().Be(existingResult);
-        pendingStore.Verify(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        reactions.Should().Be(0, "a duplicate of a completed callback must not make the application react twice");
+        _pendingStore.Verify(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
     public async Task ExecuteAsync_ShouldPersistResultAndRemovePending_OnFinalDecision()
     {
-        var pendingStore = new Mock<IPendingTransactionsStore>();
-        var auditStore = new Mock<ICallbackAuditStore>();
-        var validator = new Mock<IValidator<ReceiveMoneyCallbackRequest>>();
-        validator.Setup(v => v.ValidateAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new FluentValidation.Results.ValidationResult());
-        auditStore.Setup(x => x.TryStartAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CallbackAuditStartResult(true, null));
+        SetupStart(new CallbackAuditStartResult(true, null));
 
-        var processor = new ReceiveMoneyCallbackProcessor(
-            pendingStore.Object,
-            auditStore.Object,
-            validator.Object,
-            Mock.Of<ILogger<ReceiveMoneyCallbackProcessor>>());
-
-        var result = await processor.ExecuteAsync(CreateRequest(), CancellationToken.None);
+        var result = await CreateProcessor().ExecuteAsync(CreateRequest(), CancellationToken.None);
 
         result.IsSuccess.Should().BeTrue();
-        pendingStore.Verify(x => x.RemoveAsync("txn-100", It.IsAny<CancellationToken>()), Times.Once);
-        auditStore.Verify(x => x.SaveResultAsync("txn-100", It.IsAny<ReceiveMoneyCallbackResult>(), true, "0000", It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Once);
+        _pendingStore.Verify(x => x.RemoveAsync("txn-100", It.IsAny<CancellationToken>()), Times.Once);
+        _pendingStore.Verify(x => x.RemoveAsync("ref:client-100", It.IsAny<CancellationToken>()), Times.Once);
+        _auditStore.Verify(x => x.SaveResultAsync("txn-100", It.IsAny<ReceiveMoneyCallbackResult>(), true, "0000", It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
     public async Task ExecuteAsync_ShouldReturnFailure_WhenInFlightAndNoResult()
     {
-        var pendingStore = new Mock<IPendingTransactionsStore>();
-        var auditStore = new Mock<ICallbackAuditStore>();
-        var validator = new Mock<IValidator<ReceiveMoneyCallbackRequest>>();
-        validator.Setup(v => v.ValidateAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new FluentValidation.Results.ValidationResult());
-        auditStore.Setup(x => x.TryStartAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CallbackAuditStartResult(false, null));
+        SetupStart(new CallbackAuditStartResult(false, null));
 
-        var processor = new ReceiveMoneyCallbackProcessor(
-            pendingStore.Object,
-            auditStore.Object,
-            validator.Object,
-            Mock.Of<ILogger<ReceiveMoneyCallbackProcessor>>());
-
-        var result = await processor.ExecuteAsync(CreateRequest(), CancellationToken.None);
+        var result = await CreateProcessor().ExecuteAsync(CreateRequest(), CancellationToken.None);
 
         result.IsFailure.Should().BeTrue();
         result.Error.Code.Should().Be("Hubtel.Callback.InFlight");
@@ -91,28 +69,108 @@ public sealed class ReceiveMoneyCallbackProcessorTests : UnitTestBase
     [Fact]
     public async Task ExecuteAsync_ShouldMarkFailure_WhenExceptionOccurs()
     {
-        var pendingStore = new Mock<IPendingTransactionsStore>();
-        pendingStore.Setup(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+        _pendingStore.Setup(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("boom"));
-        var auditStore = new Mock<ICallbackAuditStore>();
-        var validator = new Mock<IValidator<ReceiveMoneyCallbackRequest>>();
-        validator.Setup(v => v.ValidateAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new FluentValidation.Results.ValidationResult());
-        auditStore.Setup(x => x.TryStartAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CallbackAuditStartResult(true, null));
+        SetupStart(new CallbackAuditStartResult(true, null));
 
-        var processor = new ReceiveMoneyCallbackProcessor(
-            pendingStore.Object,
-            auditStore.Object,
-            validator.Object,
-            Mock.Of<ILogger<ReceiveMoneyCallbackProcessor>>());
-
-        var result = await processor.ExecuteAsync(CreateRequest(), CancellationToken.None);
+        var result = await CreateProcessor().ExecuteAsync(CreateRequest(), CancellationToken.None);
 
         result.IsFailure.Should().BeTrue();
         result.Error.Code.Should().Be("Hubtel.Callback.Exception");
-        auditStore.Verify(x => x.MarkFailureAsync("txn-100", It.IsAny<CancellationToken>()), Times.Once);
+        _auditStore.Verify(x => x.MarkFailureAsync("txn-100", It.IsAny<CancellationToken>()), Times.Once);
     }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldNotActOnSuccessClaim_WhenHubtelDoesNotConfirmIt()
+    {
+        SetupStart(new CallbackAuditStartResult(true, null));
+        _verifier
+            .Setup(x => x.VerifyAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<HandlingDecision>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CallbackVerificationOutcome.NotConfirmed);
+        var reactions = 0;
+
+        var result = await CreateProcessor().ExecuteAsync(CreateRequest(), (_, _) => { reactions++; return Task.CompletedTask; });
+
+        result.IsFailure.Should().BeTrue();
+        result.Error.Code.Should().Be("Hubtel.Callback.NotConfirmed");
+        result.Error.Type.Should().Be(ErrorType.Problem, "an unconfirmed callback must be retryable, not rejected for good");
+        reactions.Should().Be(0);
+
+        // The payment stays tracked so the worker can still resolve it, and the claim is released.
+        _pendingStore.Verify(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _auditStore.Verify(x => x.SaveResultAsync(It.IsAny<string>(), It.IsAny<ReceiveMoneyCallbackResult>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Never);
+        _auditStore.Verify(x => x.MarkFailureAsync("txn-100", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldLeaveCallbackUnprocessed_WhenApplicationReactionThrows()
+    {
+        SetupStart(new CallbackAuditStartResult(true, null));
+
+        var result = await CreateProcessor().ExecuteAsync(
+            CreateRequest(),
+            (_, _) => throw new InvalidOperationException("database down"));
+
+        result.IsFailure.Should().BeTrue();
+        result.Error.Code.Should().Be("Hubtel.Callback.Exception");
+
+        // Not recorded as done and still tracked: Hubtel's retry must run the reaction again.
+        _auditStore.Verify(x => x.SaveResultAsync(It.IsAny<string>(), It.IsAny<ReceiveMoneyCallbackResult>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Never);
+        _pendingStore.Verify(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _auditStore.Verify(x => x.MarkFailureAsync("txn-100", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldReleaseClaim_EvenWhenTheRequestWasCancelled()
+    {
+        SetupStart(new CallbackAuditStartResult(true, null));
+        using var cts = new CancellationTokenSource();
+
+        await CreateProcessor().ExecuteAsync(
+            CreateRequest(),
+            async (_, _) =>
+            {
+                await cts.CancelAsync().ConfigureAwait(true);
+                throw new OperationCanceledException(cts.Token);
+            },
+            cts.Token);
+
+        _auditStore.Verify(x => x.MarkFailureAsync("txn-100", CancellationToken.None), Times.Once);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldReactThenAcknowledge_InThatOrder()
+    {
+        SetupStart(new CallbackAuditStartResult(true, null));
+        var order = new List<string>();
+        _pendingStore.Setup(x => x.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("remove-pending")).Returns(Task.CompletedTask);
+        _auditStore.Setup(x => x.SaveResultAsync(It.IsAny<string>(), It.IsAny<ReceiveMoneyCallbackResult>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("save-result")).Returns(Task.CompletedTask);
+
+        await CreateProcessor().ExecuteAsync(CreateRequest(), (_, _) => { order.Add("react"); return Task.CompletedTask; });
+
+        order.Should().Equal("react", "remove-pending", "remove-pending", "save-result");
+    }
+
+    private ReceiveMoneyCallbackProcessor CreateProcessor()
+    {
+        var validator = new Mock<IValidator<ReceiveMoneyCallbackRequest>>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<ReceiveMoneyCallbackRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new FluentValidation.Results.ValidationResult());
+
+        return new ReceiveMoneyCallbackProcessor(
+            _pendingStore.Object,
+            _auditStore.Object,
+            _verifier.Object,
+            validator.Object,
+            Mock.Of<ILogger<ReceiveMoneyCallbackProcessor>>());
+    }
+
+    private void SetupStart(CallbackAuditStartResult start) =>
+        _auditStore
+            .Setup(x => x.TryStartAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(start);
 
     private static ReceiveMoneyCallbackRequest CreateRequest() =>
         new(

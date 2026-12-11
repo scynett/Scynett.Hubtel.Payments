@@ -95,7 +95,7 @@ public static class HubtelResponseDecisionFactory
                 Category: ResponseCategory.ConfigurationError,
                 IsSuccess: false,
                 IsFinal: true,
-                ShouldRetry: true,
+                ShouldRetry: false,
                 CustomerMessage: "Payment is temporarily unavailable. Please try again later.",
                 DeveloperHint: "Ensure minimum amount is passed; otherwise contact Hubtel relationship manager to setup fees."
             ),

@@ -4,21 +4,48 @@ using Scynett.Hubtel.Payments.Application.Features.DirectReceiveMoney.Callback;
 
 namespace Scynett.Hubtel.Payments.Infrastructure.Storage;
 
+/// <summary>
+/// In-memory <see cref="ICallbackAuditStore"/> for development, tests and single-instance deployments
+/// that can tolerate losing idempotency state on restart.
+/// </summary>
+/// <remarks>
+/// State lives in this process only: it is lost on restart and is not shared between instances, so
+/// behind a load balancer two instances can each process the same callback. Use a durable store
+/// (for example the PostgreSQL package) in production. Entries are dropped after
+/// <see cref="Retention"/> so the store does not grow without bound.
+/// </remarks>
 public sealed class InMemoryCallbackAuditStore : ICallbackAuditStore
 {
+    /// <summary>How long a claim is honoured before it is considered abandoned.</summary>
+    public static readonly TimeSpan ClaimTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>How long a processed entry is kept for de-duplication.</summary>
+    public static readonly TimeSpan Retention = TimeSpan.FromHours(24);
+
+    private const int SweepEvery = 256;
+
     private sealed class AuditEntry
     {
         public bool IsProcessing { get; set; }
-        public string PayloadHash { get; set; } = string.Empty;
-        public string RawPayload { get; set; } = string.Empty;
-        public DateTimeOffset ReceivedAtUtc { get; set; }
+        public DateTimeOffset ClaimedAtUtc { get; set; }
+        public DateTimeOffset LastTouchedUtc { get; set; }
         public ReceiveMoneyCallbackResult? Result { get; set; }
-        public bool? IsSuccess { get; set; }
-        public string? ResponseCode { get; set; }
-        public DateTimeOffset? ProcessedAtUtc { get; set; }
     }
 
     private readonly ConcurrentDictionary<string, AuditEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeProvider _timeProvider;
+    private int _operations;
+
+    public InMemoryCallbackAuditStore()
+        : this(TimeProvider.System)
+    {
+    }
+
+    public InMemoryCallbackAuditStore(TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        _timeProvider = timeProvider;
+    }
 
     public Task<CallbackAuditStartResult> TryStartAsync(
         string transactionId,
@@ -27,24 +54,27 @@ public sealed class InMemoryCallbackAuditStore : ICallbackAuditStore
         DateTimeOffset receivedAtUtc,
         CancellationToken cancellationToken = default)
     {
+        var now = _timeProvider.GetUtcNow();
+        SweepOccasionally(now);
+
         var entry = _entries.GetOrAdd(transactionId, _ => new AuditEntry());
 
         lock (entry)
         {
-            if (entry.Result is not null)
+            entry.LastTouchedUtc = now;
+
+            if (entry.Result is { IsFinal: true })
             {
                 return Task.FromResult(new CallbackAuditStartResult(false, entry.Result));
             }
 
-            if (entry.IsProcessing)
+            if (entry.IsProcessing && now - entry.ClaimedAtUtc < ClaimTimeout)
             {
                 return Task.FromResult(new CallbackAuditStartResult(false, null));
             }
 
             entry.IsProcessing = true;
-            entry.PayloadHash = payloadHash;
-            entry.RawPayload = rawPayload;
-            entry.ReceivedAtUtc = receivedAtUtc;
+            entry.ClaimedAtUtc = now;
         }
 
         return Task.FromResult(new CallbackAuditStartResult(true, null));
@@ -58,28 +88,13 @@ public sealed class InMemoryCallbackAuditStore : ICallbackAuditStore
         DateTimeOffset processedAtUtc,
         CancellationToken cancellationToken = default)
     {
-        if (_entries.TryGetValue(transactionId, out var entry))
+        var entry = _entries.GetOrAdd(transactionId, _ => new AuditEntry());
+
+        lock (entry)
         {
-            lock (entry)
-            {
-                entry.IsProcessing = false;
-                entry.Result = result;
-                entry.IsSuccess = isSuccess;
-                entry.ResponseCode = responseCode;
-                entry.ProcessedAtUtc = processedAtUtc;
-            }
-        }
-        else
-        {
-            var newEntry = new AuditEntry
-            {
-                Result = result,
-                IsSuccess = isSuccess,
-                ResponseCode = responseCode,
-                ProcessedAtUtc = processedAtUtc,
-                IsProcessing = false
-            };
-            _entries[transactionId] = newEntry;
+            entry.IsProcessing = false;
+            entry.Result = result;
+            entry.LastTouchedUtc = _timeProvider.GetUtcNow();
         }
 
         return Task.CompletedTask;
@@ -98,5 +113,24 @@ public sealed class InMemoryCallbackAuditStore : ICallbackAuditStore
         }
 
         return Task.CompletedTask;
+    }
+
+    private void SweepOccasionally(DateTimeOffset now)
+    {
+        if (Interlocked.Increment(ref _operations) % SweepEvery != 0)
+            return;
+
+        foreach (var (key, entry) in _entries)
+        {
+            bool expired;
+            lock (entry)
+            {
+                expired = now - entry.LastTouchedUtc > Retention
+                    && !(entry.IsProcessing && now - entry.ClaimedAtUtc < ClaimTimeout);
+            }
+
+            if (expired)
+                _entries.TryRemove(key, out _);
+        }
     }
 }

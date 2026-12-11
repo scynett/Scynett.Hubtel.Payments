@@ -13,8 +13,7 @@ public sealed class PostgreSqlContainerFixture : IAsyncLifetime
 
     public PostgreSqlContainerFixture()
     {
-        _container = new PostgreSqlBuilder()
-            .WithImage("postgres:16-alpine")
+        _container = new PostgreSqlBuilder("postgres:16-alpine")
             .WithCleanUp(true)
             .WithDatabase("hubtel_tests")
             .WithUsername("hubtel")

@@ -5,7 +5,6 @@ using Microsoft.Extensions.DependencyInjection;
 
 using Scynett.Hubtel.Payments.Application.Common;
 using Scynett.Hubtel.Payments.Application.Features.DirectReceiveMoney.Callback;
-using Scynett.Hubtel.Payments.DirectReceiveMoney;
 
 namespace Scynett.Hubtel.Payments.AspNetCore.DirectReceiveMoney.Callback;
 
@@ -13,33 +12,31 @@ namespace Scynett.Hubtel.Payments.AspNetCore.DirectReceiveMoney.Callback;
 /// Maps the inbound Hubtel Direct Receive Money callback endpoint.
 /// </summary>
 /// <remarks>
-/// <para>
-/// <b>Behaviour change (SDK hardening):</b> this endpoint used to answer <c>400 Bad Request</c> for every
-/// unsuccessful outcome, including transient processing failures and the
-/// <c>Hubtel.Callback.InFlight</c> conflict. A 4xx tells Hubtel "delivered, do not retry", so a database
-/// blip or a concurrent delivery permanently dropped the callback. Status codes are now:
-/// </para>
+/// <para>Status codes:</para>
 /// <list type="bullet">
-///   <item><description><c>200 OK</c> — callback processed (this says nothing about whether the payment succeeded).</description></item>
+///   <item><description><c>200 OK</c> — callback processed, or a duplicate of one already processed (this says nothing about whether the payment succeeded).</description></item>
 ///   <item><description><c>400 Bad Request</c> — malformed payload / failed validation. Genuinely not retryable.</description></item>
 ///   <item><description><c>401 Unauthorized</c> — shared-secret or source-IP check failed.</description></item>
-///   <item><description><c>409 Conflict</c> — the same callback is already in flight; Hubtel may safely retry.</description></item>
-///   <item><description><c>500 Internal Server Error</c> — transient processing failure. Hubtel should retry.</description></item>
+///   <item><description><c>503 Service Unavailable</c> — the same callback is already in flight; Hubtel should retry.</description></item>
+///   <item><description><c>500 Internal Server Error</c> — processing failed, a handler threw, or a success claim could not be confirmed with Hubtel. Hubtel should retry.</description></item>
 /// </list>
 /// <para>
-/// The response body shape (<c>{ error, message }</c>) is unchanged.
+/// <b>Behaviour change (payment safety):</b> registered <see cref="IReceiveMoneyCallbackHandler"/>s now run
+/// as part of processing the callback, not after it. They run once per callback: a duplicate delivery of
+/// a callback that was fully processed is acknowledged without invoking them again, and a handler that
+/// throws leaves the callback unprocessed so that Hubtel's retry invokes it again.
 /// </para>
 /// </remarks>
 internal static class HubtelReceiveMoneyCallbackEndpoint
 {
-    internal static void Map(IEndpointRouteBuilder endpoints)
+    internal static RouteHandlerBuilder Map(IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapPost(
+        return endpoints.MapPost(
             RouteConstants.ReceiveMoneyCallback,
             async (
                 HttpContext context,
                 ReceiveMoneyCallbackRequest payload,
-                IDirectReceiveMoney directReceiveMoney,
+                ReceiveMoneyCallbackProcessor processor,
                 CancellationToken ct) =>
             {
                 var callbackValidator = context.RequestServices.GetService<ICallbackValidator>();
@@ -62,27 +59,30 @@ internal static class HubtelReceiveMoneyCallbackEndpoint
                         statusCode: StatusCodes.Status401Unauthorized);
                 }
 
+                var handlers = context.RequestServices.GetServices<IReceiveMoneyCallbackHandler>().ToList();
+
                 var result =
-                    await directReceiveMoney
-                        .HandleCallbackAsync(payload, ct)
+                    await processor
+                        .ExecuteAsync(
+                            payload,
+                            async (callbackResult, token) =>
+                            {
+                                foreach (var handler in handlers)
+                                {
+                                    await handler
+                                        .OnCompletedAsync(callbackResult, token)
+                                        .ConfigureAwait(false);
+                                }
+                            },
+                            ct)
                         .ConfigureAwait(false);
 
                 // 200 OK means "callback processed", not "payment succeeded".
                 if (result.IsSuccess)
                 {
-                    var callbackResult = result.Value;
-                    var handlers = context.RequestServices.GetServices<IReceiveMoneyCallbackHandler>();
-                    foreach (var handler in handlers)
-                    {
-                        await handler
-                            .OnCompletedAsync(callbackResult, ct)
-                            .ConfigureAwait(false);
-                    }
-
                     return Results.Ok();
                 }
 
-                // No dependency on Scynett.Common.Domain here:
                 var code = result.Error?.Code ?? "Hubtel.Callback.Error";
                 var message = result.Error?.Description ?? "Callback processing failed.";
 

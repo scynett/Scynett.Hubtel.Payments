@@ -36,3 +36,11 @@ internal static partial class PendingTransactionsWorkerLogMessages
         Message = "PendingTransactionsWorker loop error.")]
     public static partial void LoopError(ILogger logger, Exception ex);
 }
+
+
+internal static partial class PendingTransactionsWorkerLogMessages
+{
+    [LoggerMessage(EventId = 7709, Level = LogLevel.Warning,
+        Message = "Gave up resolving pending transaction {TransactionId} after {Age}. Its outcome is unknown and needs manual reconciliation. Removed.")]
+    public static partial void Expired(ILogger logger, string transactionId, TimeSpan age);
+}

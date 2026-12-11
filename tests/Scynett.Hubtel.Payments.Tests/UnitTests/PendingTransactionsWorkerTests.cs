@@ -313,6 +313,7 @@ public sealed class PendingTransactionsWorkerTests : UnitTestBase
             Microsoft.Extensions.Options.Options.Create(workerOptions ?? new PendingTransactionsWorkerOptions
             {
                 CallbackGracePeriod = TimeSpan.FromMinutes(1),
+                UnpaidGracePeriod = TimeSpan.FromMinutes(1),
                 PollInterval = TimeSpan.Zero
             }),
             logger ?? NullLogger<PendingTransactionsWorker>.Instance);

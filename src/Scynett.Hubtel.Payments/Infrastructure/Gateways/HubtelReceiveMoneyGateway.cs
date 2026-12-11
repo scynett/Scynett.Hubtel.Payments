@@ -33,6 +33,8 @@ internal sealed class HubtelReceiveMoneyGateway(
     IHubtelDirectReceiveMoneyApi api)
     : IHubtelReceiveMoneyGateway
 {
+    private static readonly JsonSerializerOptions ErrorSerializerOptions = new(JsonSerializerDefaults.Web);
+
     public async Task<GatewayInitiateReceiveMoneyResult> InitiateAsync(
         GatewayInitiateReceiveMoneyRequest request,
         CancellationToken cancellationToken = default)
@@ -159,7 +161,7 @@ internal sealed class HubtelReceiveMoneyGateway(
 #pragma warning disable CA1031 // Do not catch general exception types
         try
         {
-            return JsonSerializer.Deserialize<HubtelApiErrorDto>(content);
+            return JsonSerializer.Deserialize<HubtelApiErrorDto>(content, ErrorSerializerOptions);
         }
         catch
         {

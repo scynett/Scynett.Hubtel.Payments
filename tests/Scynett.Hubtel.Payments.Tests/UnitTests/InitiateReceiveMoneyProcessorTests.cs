@@ -158,8 +158,9 @@ public sealed class InitiateReceiveMoneyProcessorTests : UnitTestBase
         result.IsFailure.Should().BeTrue();
         result.Error.Code.Should().Be("DirectReceiveMoney.ValidationError");
         pendingStore.Verify(
-            x => x.AddAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()),
-            Times.Never);
+            x => x.RemoveAsync("ref:" + InitiateReceiveMoneyRequestBuilder.ValidRequest().ClientReference, It.IsAny<CancellationToken>()),
+            Times.Once,
+            "a definitive rejection leaves nothing to reconcile");
     }
 
     // A 5xx from Hubtel is "we do not know", not "the payment failed". The failure that reaches the caller

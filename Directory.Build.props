@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- .NET -->
-    <TargetFramework>net9.0</TargetFramework>
+    <!-- Each project sets its own target frameworks. -->
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0](https://github.com/scynett/Scynett.Hubtel.Payments/compare/Scynett.Hubtel.Payments-v0.2.0...Scynett.Hubtel.Payments-v0.3.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* MapHubtelDirectReceiveMoney no longer maps the transaction status endpoint; use MapHubtelTransactionStatus and require authorization on it. Success callbacks are answered 500 until Hubtel's status API confirms them, which needs the server IP whitelisted by Hubtel (opt out with CallbackVerification = None). AddHubtelPostgreSqlStorage also registers a callback audit store and creates a callback_audit table. IReceiveMoneyCallbackHandler runs before the callback is recorded and no longer runs for duplicates. DirectReceiveMoneyOptions.DefaultCallbackAddress, IHubtelReceiveMoneyClient and HubtelResilienceOptions are removed. See docs/CONSUMER-MIGRATION-0.3.0.md.
+* MapHubtelDirectReceiveMoney no longer maps the transaction status endpoint; use MapHubtelTransactionStatus and require authorization on it. Success callbacks are answered 500 until Hubtel's status API confirms them, which needs the server IP whitelisted by Hubtel (opt out with CallbackVerification = None). AddHubtelPostgreSqlStorage also registers a callback audit store and creates a callback_audit table. IReceiveMoneyCallbackHandler runs before the callback is recorded and no longer runs for duplicates. DirectReceiveMoneyOptions.DefaultCallbackAddress, IHubtelReceiveMoneyClient and HubtelResilienceOptions are removed. See docs/CONSUMER-MIGRATION-0.3.0.md.
+
+### Features
+
+* close the paths where a payment could be lost, duplicated or forged ([69e4232](https://github.com/scynett/Scynett.Hubtel.Payments/commit/69e42328e8f9533d6cdec7bd0040ce484833dfeb))
+* close the paths where a payment could be lost, duplicated or forged ([#22](https://github.com/scynett/Scynett.Hubtel.Payments/issues/22)) ([d97d072](https://github.com/scynett/Scynett.Hubtel.Payments/commit/d97d07218c3a60a04e6b2dd3ad4dbd586e4e1057))
+
 ## [0.2.0](https://github.com/scynett/Scynett.Hubtel.Payments/compare/Scynett.Hubtel.Payments-v0.1.13...Scynett.Hubtel.Payments-v0.2.0) (2026-07-14)
 
 

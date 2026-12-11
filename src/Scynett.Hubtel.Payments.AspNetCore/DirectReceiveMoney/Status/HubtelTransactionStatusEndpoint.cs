@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 
+using Scynett.Hubtel.Payments.Application.Common;
 using Scynett.Hubtel.Payments.Application.Features.DirectReceiveMoney.Status;
 using Scynett.Hubtel.Payments.DirectReceiveMoney;
 
@@ -9,9 +10,9 @@ namespace Scynett.Hubtel.Payments.AspNetCore.DirectReceiveMoney.Status;
 
 internal static class HubtelTransactionStatusEndpoint
 {
-    internal static void Map(IEndpointRouteBuilder endpoints)
+    internal static RouteHandlerBuilder Map(IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet(
+        return endpoints.MapGet(
             RouteConstants.TransactionStatus,
             async (
                 string clientReference,
@@ -30,9 +31,13 @@ internal static class HubtelTransactionStatusEndpoint
                 var code = result.Error?.Code ?? "Hubtel.Status.Error";
                 var message = result.Error?.Description ?? "Unable to retrieve transaction status.";
 
-                return Results.BadRequest(new { error = code, message });
+                // Only a bad query is the caller's fault; anything else is Hubtel or us.
+                var statusCode = result.Error?.Type == ErrorType.Validation
+                    ? StatusCodes.Status400BadRequest
+                    : StatusCodes.Status502BadGateway;
+
+                return Results.Json(new { error = code, message }, statusCode: statusCode);
             })
-            .AllowAnonymous()
             .WithName("HubtelDirectReceiveMoneyStatus")
             .WithTags("Hubtel", "DirectReceiveMoney");
     }

@@ -180,9 +180,6 @@ for — the SDK validating a channel does not mean Hubtel accepts it.
 
 ## Not addressed here (known, deliberately out of scope)
 
-- `ICallbackAuditStore` has only an **in-memory** implementation — idempotency and replay protection do not
-  survive a restart and do not work across instances.
-- Dead public types: `IHubtelPayments`, `IHubtelReceiveMoneyClient`, `ResilienceSettings`
-  (`HubtelOptions.Resilience` is not the type actually used to configure resilience — see
-  `HubtelResilienceOptions`), and the `MyProperty` stubs.
-- The test project targets `net10.0` while the libraries target `net9.0`.
+Superseded: see [CONSUMER-MIGRATION-0.3.0.md](CONSUMER-MIGRATION-0.3.0.md), which adds a durable callback
+audit store, makes `HubtelOptions.Resilience` the setting that is actually used, removes the dead types and
+targets `net10.0` alongside `net9.0`.

@@ -39,4 +39,20 @@ public sealed class PostgreSqlStorageOptions
     /// Gets the fully qualified table name (schema.table).
     /// </summary>
     public string FullTableName => $"\"{SchemaName}\".\"{TableName}\"";
+
+    /// <summary>
+    /// Table name for the callback audit (idempotency) records. Defaults to "callback_audit".
+    /// </summary>
+    public string CallbackAuditTableName { get; set; } = "callback_audit";
+
+    /// <summary>
+    /// How long a callback may stay claimed by one instance before another may take it over.
+    /// It must comfortably exceed the time your callback handlers take. Defaults to 5 minutes.
+    /// </summary>
+    public TimeSpan CallbackClaimTimeout { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Gets the fully qualified callback audit table name (schema.table).
+    /// </summary>
+    public string FullCallbackAuditTableName => $"\"{SchemaName}\".\"{CallbackAuditTableName}\"";
 }

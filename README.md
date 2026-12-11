@@ -15,15 +15,20 @@ Built for real-world payment systems in Ghana.
 
 ### Install
 ```bash
-dotnet add package Scynett.Hubtel.Payments
-dotnet add package Scynett.Hubtel.Payments.AspNetCore        # optional extensions
-dotnet add package Scynett.Hubtel.Payments.Storage.PostgreSql # optional persistent store
+dotnet add package ScynettPayments
+dotnet add package ScynettPayments.AspNetCore        # callback endpoint and guards
+dotnet add package ScynettPayments.Storage.PostgreSql # durable stores (use in production)
 ```
 
 ### Configure services
 ```csharp
 using Scynett.Hubtel.Payments.DependencyInjection;
 using Scynett.Hubtel.Payments.Options;
+using Scynett.Hubtel.Payments.AspNetCore.Common.Http;
+using Scynett.Hubtel.Payments.AspNetCore.DirectReceiveMoney;
+using Scynett.Hubtel.Payments.AspNetCore.DirectReceiveMoney.Callback;
+using Scynett.Hubtel.Payments.DirectReceiveMoney;
+using Scynett.Hubtel.Payments.Storage.PostgreSql;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -36,11 +41,18 @@ builder.Services.AddOptions<DirectReceiveMoneyOptions>().Configure(o =>
 });
 
 builder.Services.AddHubtelPayments();
-builder.Services.AddHubtelPaymentsWorker(); // opt-in polling worker
+builder.Services.AddHubtelPostgreSqlStorage(builder.Configuration.GetConnectionString("Database")!);
+
+// Resolves payments whose callback never arrived, and tells you the outcome.
+builder.Services.AddScoped<IPendingTransactionResolvedHandler, MyResolvedHandler>();
+builder.Services.AddHubtelPaymentsWorker();
+
+// Your reaction to a callback. Runs once per callback; throw to have Hubtel redeliver.
+builder.Services.AddScoped<IReceiveMoneyCallbackHandler, MyCallbackHandler>();
 
 var app = builder.Build();
 app.UseHubtelCorrelation(); // correlates inbound callbacks with outbound requests
-app.MapGet("/", () => "OK");
+app.MapHubtelDirectReceiveMoney(); // POST /hubtel/direct-receive-money/callback
 app.Run();
 ```
 
@@ -69,10 +81,11 @@ public sealed class PaymentsController : ControllerBase
 
 ## Features
 - ✅ Direct Receive Money initiation (`InitiateAsync`).
-- ✅ Callback processing with validation, decision mapping, and audit store.
+- ✅ Callback processing that is idempotent across restarts and instances (PostgreSQL audit store), with success callbacks confirmed against Hubtel's status API before they are acted on.
 - ✅ Transaction status checks (`CheckStatusAsync`) with Refit clients.
 - ✅ `OperationResult<T>` envelope + rich `Error` metadata (ProviderCode, ProviderMessage, metadata dictionary).
-- ✅ Opt-in `PendingTransactionsWorker` and persistent store abstractions.
+- ✅ Every payment is tracked from before the request is sent; the opt-in `PendingTransactionsWorker` resolves the ones whose callback or answer was lost and reports the outcome to your handler.
+- ✅ The debit request is never retried automatically.
 - ✅ Correlation + observability: ActivitySource instrumentation, `X-Correlation-Id` propagation, structured logging hooks.
 - ✅ Handles Hubtel error codes and categorizes responses (success/pending/config errors/etc.).
 - 🧭 Roadmap: additional Hubtel APIs (payouts, refunds), more storage providers, docs site.
@@ -80,10 +93,11 @@ public sealed class PaymentsController : ControllerBase
 ---
 
 ## Requirements
-- .NET 9.0 or later (SDK/Runtime). Tests also target .NET 10 for forward-compatibility.
+- .NET 9.0 or .NET 10.0.
 - Hubtel API credentials (Client ID, Client Secret).
 - A public HTTPS callback endpoint for Receive Money callbacks.
-- If persistence is required, configure a durable `IPendingTransactionsStore` (PostgreSQL package provided.).
+- A durable store. The defaults are in-memory and lose pending payments and idempotency state on restart; use the PostgreSQL package (or your own `IPendingTransactionsStore` and `ICallbackAuditStore`) in production.
+- Your server's public IP whitelisted by Hubtel for the Transaction Status API. Callback verification and the worker both depend on it.
 
 ---
 
@@ -101,10 +115,12 @@ public sealed class PaymentsController : ControllerBase
 ### Optional options
 | Options class | Key properties |
 |---------------|----------------|
-| `DirectReceiveMoneyOptions` | `PosSalesId` override, `DefaultCallbackAddress`. |
-| `PendingTransactionsWorkerOptions` | `CallbackGracePeriod`, `PollInterval`, `BatchSize`. |
+| `DirectReceiveMoneyOptions` | `PosSalesId` override, `AllowedChannels`, `CallbackVerification` (default `StatusApi`). |
+| `HubtelOptions.Resilience` | Retries and circuit breaker for the status call. The debit request is never retried. |
+| `CallbackValidationOptions` | Shared secret (header or query parameter) and source IP allow list for the callback endpoint. |
+| `PendingTransactionsWorkerOptions` | `CallbackGracePeriod`, `PollInterval`, `BatchSize`, `UnpaidGracePeriod`, `MaxPendingAge`. |
 | `PendingTransactionsCleanupOptions` | `RetentionPeriod`, `CleanupInterval`. |
-| `PostgreSqlStorageOptions` (if using SQL store) | `ConnectionString`, `SchemaName`, `TableName`, `AutoCreateSchema`. |
+| `PostgreSqlStorageOptions` (if using SQL store) | `ConnectionString`, `SchemaName`, `TableName`, `CallbackAuditTableName`, `AutoCreateSchema`. |
 
 Example `appsettings.json`:
 ```json
@@ -116,10 +132,6 @@ Example `appsettings.json`:
     "ReceiveMoneyBaseAddress": "https://rmp.hubtel.com",
     "TransactionStatusBaseAddress": "https://api-txnstatus.hubtel.com"
   },
-  "DirectReceiveMoney": {
-    "PosSalesId": "POS-123",
-    "DefaultCallbackAddress": "https://myapp.example.com/hubtel/callback"
-  },
   "Hubtel:Storage:PostgreSql": {
     "ConnectionString": "Host=localhost;Database=hubtel;Username=user;Password=pass",
     "SchemaName": "hubtel",
@@ -127,6 +139,11 @@ Example `appsettings.json`:
   }
 }
 ```
+
+---
+
+## Upgrading
+Behaviour and API changes are described per release: [0.3.0](docs/CONSUMER-MIGRATION-0.3.0.md), [0.2.0](docs/CONSUMER-MIGRATION-0.2.0.md).
 
 ---
 
@@ -160,7 +177,7 @@ Inspect `Error.ProviderCode`/`ProviderMessage` to surface native Hubtel error co
 ---
 
 ## Versioning & releases
-- Uses a single [Semantic Versioning](https://semver.org/) line (MAJOR.MINOR.PATCH) shared by all NuGet packages. The current baseline is **0.1.10** and is centrally managed via `Directory.Build.props`.
+- Uses a single [Semantic Versioning](https://semver.org/) line (MAJOR.MINOR.PATCH) shared by all NuGet packages. The version is centrally managed via `Directory.Build.props`.
 - [release-please](https://github.com/googleapis/release-please) watches `main`, uses Conventional Commit PR titles to compute the next SemVer, and opens a release PR with the changelog.
 - Merging the release PR triggers [`release-and-publish.yml`](.github/workflows/release-and-publish.yml), which tags the repo (`vX.Y.Z`), creates the GitHub Release, and publishes every package (`ScynettPayments`, `ScynettPayments.AspNetCore`, `ScynettPayments.Storage.PostgreSql`) to NuGet.org automatically.
 - Every PR also runs [`preview-next-version.yml`](.github/workflows/preview-next-version.yml) to show what version would be released if merged, so you can confirm the bump before landing changes.
@@ -170,7 +187,8 @@ Inspect `Error.ProviderCode`/`ProviderMessage` to surface native Hubtel error co
 
 ## Security notes
 - Always use HTTPS callback URLs and enforce domain/IP allowlists where possible.
-- The `ICallbackValidator` abstraction allows shared-secret or IP-based validation of callbacks.
+- Hubtel does not sign callbacks. Leave `CallbackVerification` on so a success callback is confirmed with Hubtel before your handler sees it, and enable `AddHubtelCallbackValidation` (shared secret and/or IP allow list) to keep strangers off the endpoint.
+- The transaction status endpoint is not mapped by default. If you map it (`MapHubtelTransactionStatus()`), require authorization on it.
 - Do not log `ClientSecret` or raw Hubtel payloads; the SDK already masks MSISDN except when explicitly needed.
 - Rotate credentials regularly and scope Hubtel API keys to the minimum required permissions.
 

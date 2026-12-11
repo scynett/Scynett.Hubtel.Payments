@@ -54,3 +54,22 @@ internal static partial class ReceiveMoneyCallbackLogMessages
         string transactionId,
         string clientReference);
 }
+
+internal static partial class ReceiveMoneyCallbackLogMessages
+{
+    [LoggerMessage(EventId = HubtelEventIds.DirectReceiveMoneyCallbackNotConfirmed,
+        Level = LogLevel.Warning,
+        Message = "Hubtel callback claimed success but could not be confirmed with Hubtel; it was not processed. TransactionId={TransactionId}, ClientReference={ClientReference}")]
+    public static partial void NotConfirmed(
+        ILogger logger,
+        string transactionId,
+        string clientReference);
+
+    [LoggerMessage(EventId = HubtelEventIds.DirectReceiveMoneyCallbackReleaseFailed,
+        Level = LogLevel.Error,
+        Message = "Could not release the in-flight marker for a failed Hubtel callback. TransactionId={TransactionId}")]
+    public static partial void ReleaseFailed(
+        ILogger logger,
+        Exception exception,
+        string transactionId);
+}

@@ -36,6 +36,11 @@ public static class ServiceCollectionExtensions
     /// fail with a 401 from Hubtel on the first real payment attempt; it now fails fast at host startup with
     /// "Hubtel ClientId and ClientSecret must be provided".
     /// </para>
+    /// <para>
+    /// The default <see cref="IPendingTransactionsStore"/> and <see cref="ICallbackAuditStore"/> are
+    /// in-memory: they are lost on restart and are not shared between instances. Register a durable store
+    /// (for example <c>AddHubtelPostgreSqlStorage</c>) for anything that handles real money.
+    /// </para>
     /// </remarks>
     public static IServiceCollection AddHubtelPayments(this IServiceCollection services, Action<PendingTransactionsWorkerOptions>? configure = null)
     {
@@ -56,6 +61,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IValidator<ReceiveMoneyCallbackRequest>, ReceiveMoneyCallbackRequestValidator>();
         services.AddScoped<IValidator<TransactionStatusQuery>, TransactionStatusQueryValidator>();
 
+        // --- Callback verification (replaceable: register your own before calling this method)
+        services.TryAddScoped<IReceiveMoneyCallbackVerifier, StatusApiCallbackVerifier>();
+
         // --- Processors
         services.AddScoped<InitiateReceiveMoneyProcessor>();
         services.AddScoped<ReceiveMoneyCallbackProcessor>();
@@ -72,11 +80,12 @@ public static class ServiceCollectionExtensions
                 client.BaseAddress = ResolveBaseAddress(
                     options.ReceiveMoneyBaseAddress,
                     nameof(HubtelOptions.ReceiveMoneyBaseAddress));
-                client.Timeout = ResolveTimeout(options.TimeoutSeconds);
+                client.Timeout = ResolveClientTimeout(options);
             })
             .AddHttpMessageHandler<HubtelCorrelationHandler>()
             .AddHttpMessageHandler<HubtelAuthHandler>()
-            .AddHubtelResilience();
+            // The debit request is not idempotent: it must never be re-sent automatically.
+            .AddHubtelResilience(allowRetries: false);
 
         services.AddRefitClient<IHubtelTransactionStatusApi>()
             .ConfigureHttpClient((sp, client) =>
@@ -85,15 +94,15 @@ public static class ServiceCollectionExtensions
                 client.BaseAddress = ResolveBaseAddress(
                     options.TransactionStatusBaseAddress,
                     nameof(HubtelOptions.TransactionStatusBaseAddress));
-                client.Timeout = ResolveTimeout(options.TimeoutSeconds);
+                client.Timeout = ResolveClientTimeout(options);
             })
             .AddHttpMessageHandler<HubtelCorrelationHandler>()
             .AddHttpMessageHandler<HubtelAuthHandler>()
-            .AddHubtelResilience();
+            .AddHubtelResilience(allowRetries: true);
 
+        services.AddOptions<DirectReceiveMoneyOptions>();
         services.AddOptions<PendingTransactionsWorkerOptions>();
         services.AddOptions<PendingTransactionsCleanupOptions>();
-        services.AddOptions<HubtelResilienceOptions>();
         if (configure is not null)
             services.Configure(configure);
 
@@ -102,6 +111,10 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>
+    /// Registers the background worker that resolves payments whose callback never arrived.
+    /// Register an <see cref="IPendingTransactionResolvedHandler"/> to be told the outcome.
+    /// </summary>
     public static IServiceCollection AddHubtelPaymentsWorker(
         this IServiceCollection services,
         Action<PendingTransactionsWorkerOptions>? configure = null)
@@ -150,22 +163,23 @@ public static class ServiceCollectionExtensions
         return uri;
     }
 
-    private static TimeSpan ResolveTimeout(int timeoutSeconds)
-    {
-        var value = timeoutSeconds <= 0 ? 30 : timeoutSeconds;
-        return TimeSpan.FromSeconds(value);
-    }
+    /// <summary>
+    /// HttpClient's own timeout sits just outside the resilience pipeline's total timeout, so the
+    /// pipeline is always the one that fires and a timeout surfaces as one known exception type.
+    /// </summary>
+    private static TimeSpan ResolveClientTimeout(HubtelOptions options)
+        => HubtelHttpPolicies.ResolveTotalTimeout(options) + TimeSpan.FromSeconds(5);
 
-    private static IHttpClientBuilder AddHubtelResilience(this IHttpClientBuilder builder)
+    private static IHttpClientBuilder AddHubtelResilience(this IHttpClientBuilder builder, bool allowRetries)
     {
-        builder.Services
-            .AddOptions<HttpStandardResilienceOptions>(builder.Name)
-            .Configure<IOptions<HubtelResilienceOptions>>((options, cfg) => HubtelHttpPolicies.Apply(options, cfg.Value));
+        // Configure through the pipeline builder. Registering options under the client name by hand
+        // does not work: the standard handler reads them under its own derived name.
+        builder.AddStandardResilienceHandler()
+            .Configure((options, sp) => HubtelHttpPolicies.Apply(
+                options,
+                sp.GetRequiredService<IOptions<HubtelOptions>>().Value,
+                allowRetries));
 
-        builder.AddStandardResilienceHandler();
         return builder;
     }
 }
-
-
-

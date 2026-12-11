@@ -27,6 +27,8 @@ public static class HubtelEventIds
     public const int DirectReceiveMoneyCallbackPendingRemoved = 132;
     public const int DirectReceiveMoneyCallbackValidationFailed = 133;
     public const int DirectReceiveMoneyCallbackProcessingFailed = 134;
+    public const int DirectReceiveMoneyCallbackNotConfirmed = 135;
+    public const int DirectReceiveMoneyCallbackReleaseFailed = 136;
 
     // Callback Events (200-299) - Legacy/Generic
     public const int CallbackReceived = 200;

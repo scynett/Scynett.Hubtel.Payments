@@ -62,19 +62,28 @@ public sealed class CallbackValidator : ICallbackValidator
             return Task.FromResult(CallbackValidationResult.Success);
         }
 
-        if (!string.IsNullOrWhiteSpace(_options.SharedSecret))
+        var hasSecret = !string.IsNullOrWhiteSpace(_options.SharedSecret);
+        var hasAllowList = _options.AllowedCidrs.Any(c => !string.IsNullOrWhiteSpace(c));
+
+        if (!hasSecret && !hasAllowList)
         {
-            if (!context.Request.Headers.TryGetValue(_options.SignatureHeaderName, out var headerValue) ||
-                !SecretsMatch(headerValue.ToString(), _options.SharedSecret))
-            {
-                _logger.LogWarning("Callback validation failed due to invalid shared secret.");
-                return Task.FromResult(CallbackValidationResult.Failure(
-                    "Hubtel.Callback.InvalidSignature",
-                    "Callback shared-secret validation failed."));
-            }
+            // Enabled but with nothing to check against. Letting everything through would be a guard
+            // that looks switched on and protects nothing, so fail closed and say why.
+            _logger.LogError("Callback validation is enabled but neither SharedSecret nor AllowedCidrs is configured. Rejecting the callback.");
+            return Task.FromResult(CallbackValidationResult.Failure(
+                "Hubtel.Callback.ValidationNotConfigured",
+                "Callback validation is enabled but not configured."));
         }
 
-        if (_options.AllowedCidrs.Count > 0)
+        if (hasSecret && !SecretsMatch(ReadPresentedSecret(context), _options.SharedSecret!))
+        {
+            _logger.LogWarning("Callback validation failed due to invalid shared secret.");
+            return Task.FromResult(CallbackValidationResult.Failure(
+                "Hubtel.Callback.InvalidSignature",
+                "Callback shared-secret validation failed."));
+        }
+
+        if (hasAllowList)
         {
             var remoteIp = context.Connection.RemoteIpAddress;
             if (remoteIp is null || !IsIpAllowed(remoteIp))
@@ -101,8 +110,30 @@ public sealed class CallbackValidator : ICallbackValidator
         return CryptographicOperations.FixedTimeEquals(presentedBytes, expectedBytes);
     }
 
+    private string? ReadPresentedSecret(HttpContext context)
+    {
+        if (context.Request.Headers.TryGetValue(_options.SignatureHeaderName, out var headerValue)
+            && !string.IsNullOrEmpty(headerValue.ToString()))
+        {
+            return headerValue.ToString();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_options.SecretQueryParameterName)
+            && context.Request.Query.TryGetValue(_options.SecretQueryParameterName, out var queryValue))
+        {
+            return queryValue.ToString();
+        }
+
+        return null;
+    }
+
     private bool IsIpAllowed(IPAddress remoteIp)
     {
+        // A dual-stack listener reports an IPv4 caller as ::ffff:a.b.c.d. Compare it as the IPv4
+        // address it is, or it can never match an IPv4 range.
+        if (remoteIp.IsIPv4MappedToIPv6)
+            remoteIp = remoteIp.MapToIPv4();
+
         foreach (var cidr in _options.AllowedCidrs)
         {
             if (string.IsNullOrWhiteSpace(cidr))

@@ -3,6 +3,14 @@ name: Release & Publish
 on:
   push:
     branches: [main]
+  # Publishes an already-cut release tag. Use it when the automatic publish after a release failed --
+  # re-running that run is no good, because a re-run replays the workflow as it was at that commit.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. Scynett.Hubtel.Payments-v0.3.0"
+        required: true
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
@@ -12,6 +20,7 @@ jobs:
   release:
     name: Release Please
     runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' }}
     permissions:
       contents: write
       pull-requests: write
@@ -35,19 +44,43 @@ jobs:
     # main packed and ran `dotnet nuget push`, and the only thing standing between an accidental
     # publish and NuGet.org was --skip-duplicate -- i.e. the version happening not to have changed.
     # That is not a safety mechanism, it is a coincidence.
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    # A manual run publishes the tag it is given instead. The release job is skipped then, so the
+    # condition needs !cancelled() to keep a skipped dependency from skipping this job too.
+    if: >-
+      ${{ !cancelled() && (
+        (github.event_name == 'push' && needs.release.outputs.release_created == 'true') ||
+        github.event_name == 'workflow_dispatch'
+      ) }}
     permissions:
       contents: read
+      # NuGet Trusted Publishing: the job's OIDC token is exchanged for a short-lived API key, so no
+      # long-lived key is stored in the repo. The last one expired silently and failed the 0.3.0
+      # publish. The policy lives on nuget.org (owner snettey, repo scynett/Scynett.Hubtel.Payments,
+      # workflow release-and-publish.yml); renaming this file breaks it.
+      id-token: write
     env:
       SOLUTION_PATH: Scynett.Hubtel.Payments.sln
       ARTIFACTS_DIR: artifacts/nuget
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       DOTNET_NOLOGO: 1
     steps:
+      - name: Check the requested tag
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^Scynett\.Hubtel\.Payments-v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a release tag (expected Scynett.Hubtel.Payments-vX.Y.Z)."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # A manual run publishes exactly the tagged release commit, whose Directory.Build.props
+          # carries that release's version. A push builds the commit that was pushed.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
@@ -77,5 +110,14 @@ jobs:
           dotnet pack src/Scynett.Hubtel.Payments.AspNetCore/Scynett.Hubtel.Payments.AspNetCore.csproj -c Release --no-build -o ${{ env.ARTIFACTS_DIR }}
           dotnet pack src/Scynett.Hubtel.Payments.Storage.PostgreSql/Scynett.Hubtel.Payments.Storage.PostgreSql.csproj -c Release --no-build -o ${{ env.ARTIFACTS_DIR }}
 
+      # Log in right before pushing: the key it returns is valid for about an hour.
+      - name: NuGet login (Trusted Publishing)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: snettey
+
       - name: Publish packages to NuGet.org
-        run: dotnet nuget push ${{ env.ARTIFACTS_DIR }}/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push ${{ env.ARTIFACTS_DIR }}/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
